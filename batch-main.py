@@ -3,6 +3,8 @@ import mlx.core as mx
 import argparse
 import random
 
+from model_names import shortcut_name_to_full_name
+
 parser = argparse.ArgumentParser()
 parser.add_argument("--model", type=str, default="qwen3-0.6b")
 
@@ -40,30 +42,36 @@ parser.add_argument("--device", type=str, default="gpu")
 parser.add_argument("--batch-size", type=int, default=5)
 parser.add_argument("--prefill-step", type=int, default=128)
 parser.add_argument("--max-seq-len", type=int, default=512)
-parser.add_argument("--enable-flash-attn", action="store_true")
 parser.add_argument("--enable-thinking", action="store_true")
 args = parser.parse_args()
 
+if args.device != "gpu":
+    parser.error("The completed Week 2 and Week 3 models require --device gpu")
+
+batch_options = {}
 if args.solution == "tiny_llm":
     print("Using your tiny_llm solution")
     from tiny_llm import models, batch_generate
 
 elif args.solution == "tiny_llm_ref" or args.solution == "ref":
     print("Using tiny_llm_ref solution")
-    from tiny_llm_ref import models, batch_generate
+    from tiny_llm_ref import models
+    from tiny_llm_ref.batch import _batch_generate_with_cli_tokenizer as batch_generate
+
+    if args.loader == "week3":
+        batch_options["_release_snapshot_after_last_lookup"] = True
+        batch_options["_use_singleton_mlp"] = True
+        batch_options["_use_leading_four_mlp"] = True
+        batch_options["_reuse_decode_packs"] = True
 
 else:
     raise ValueError(f"Solution {args.solution} not supported")
 
-args.model = models.shortcut_name_to_full_name(args.model)
+args.model = shortcut_name_to_full_name(args.model)
 mlx_model, tokenizer = load(args.model)
 
 with mx.stream(mx.gpu if args.device == "gpu" else mx.cpu):
     dispatch_kwargs = {}
-    if args.loader == "week2":
-        dispatch_kwargs["enable_flash_attn"] = args.enable_flash_attn
-    elif args.enable_flash_attn:
-        print("--enable-flash-attn is only used by the week2 loader; ignoring it")
 
     print(
         f"Using {args.loader} loader with thinking={args.enable_thinking} for {args.model}"
@@ -100,6 +108,7 @@ with mx.stream(mx.gpu if args.device == "gpu" else mx.cpu):
         max_seq_len=args.max_seq_len,
         batch_size=args.batch_size,
         prefill_step=args.prefill_step,
+        **batch_options,
     )
     for prompt_idx, text in result:
         print(f"--- {prompt_idx} ---")

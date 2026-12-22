@@ -12,7 +12,10 @@ class FastRMSNorm:
         self.dim = dim
         self.weight = weight
         self.eps = eps
-        self.dispatch_counts = {"register_cached": 0, "fixed_width_fallback": 0}
+        self.dispatch_counts = {
+            "register_cached": 0,
+            "fixed_width_fallback": 0,
+        }
 
     def __call__(self, x: mx.array) -> mx.array:
         if x.ndim == 0 or x.shape[-1] != self.dim:
@@ -50,7 +53,6 @@ class FastRoPE:
     def __call__(self, x: mx.array, offset: int | list[int] | mx.array = 0) -> mx.array:
         if x.ndim != 4 or x.shape[-1] != self.dims:
             raise ValueError(f"FastRoPE expects [B, L, H, {self.dims}]")
-        # The model already prepared this vector once for all Q/K projections.
         if not isinstance(offset, mx.array) or offset.ndim == 0 or offset.dtype != mx.int32:
             offset = self.prepare_offsets(offset, x.shape[0])
         return tiny_llm_ext.rope(x, offset, self.dims, self.base, self.traditional)
@@ -60,6 +62,27 @@ def swiglu(gate: mx.array, up: mx.array) -> mx.array:
     """Fuse SiLU(gate) and the elementwise product with up."""
     return tiny_llm_ext.swiglu(gate, up)
 
+
+def scaled_dot_product_attention(
+    query: mx.array,
+    key: mx.array,
+    value: mx.array,
+    scale: float,
+    mask: mx.array | str | None = None,
+) -> mx.array:
+    pass
+
+
+def decode_attention_custom(
+    query: mx.array,
+    key: mx.array,
+    value: mx.array,
+    scale: float,
+    mask: mx.array | str | None = None,
+) -> mx.array:
+    # The bounded decode experiment is not learner-owned. Keep this compatibility
+    # name on the readable path for Week 3 callers.
+    return scaled_dot_product_attention(query, key, value, scale, mask)
 
 def _prepare_dense_attention_inputs(
     query: mx.array,

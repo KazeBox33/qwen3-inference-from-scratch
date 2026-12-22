@@ -12,13 +12,19 @@ using namespace nb::literals;
 NB_MODULE(_ext, m) { //创建python模块
     m.doc() = "tiny-llm extensions for MLX";
 
-    m.def("load_library", &tiny_llm_ext::load_library, "device"_a, "path"_a);
+    m.def("load_library", &tiny_llm_ext::load_library, "path"_a);
     m.def("rms_norm", &tiny_llm_ext::rms_norm, "x"_a, "weight"_a, "eps"_a, "stream"_a = nb::none());
     m.def("rope", &tiny_llm_ext::rope, "x"_a, "offsets"_a, "dims"_a, "base"_a,
           "traditional"_a = false, "stream"_a = nb::none());
     m.def("swiglu", &tiny_llm_ext::swiglu, "gate"_a, "up"_a, "stream"_a = nb::none());
     m.def("paged_cache_update", &tiny_llm_ext::paged_cache_update, "pages"_a, "values"_a,
           "page_id"_a, "start"_a, "stream"_a = nb::none());
+    m.def("paged_attention", &tiny_llm_ext::paged_attention, "q"_a, "key_pages"_a,
+          "value_pages"_a, "block_table"_a, "context_lens"_a, "scale"_a,
+          "is_causal"_a, "num_kv_heads"_a, "num_heads"_a, "stream"_a = nb::none());
+    m.def("quantized_embedding", &tiny_llm_ext::quantized_embedding, "indices"_a,
+          "scales"_a, "biases"_a, "weight"_a, "group_size"_a, "bits"_a,
+          "stream"_a = nb::none());
     m.def("_dense_attention_prefill_mma", &tiny_llm_ext::_dense_attention_prefill_mma, "query"_a, "key"_a, "value"_a,
           "mask"_a, "scale"_a, "is_causal"_a, "has_mask"_a, "num_heads"_a, "num_kv_heads"_a, "stream"_a = nb::none());
 
@@ -42,7 +48,7 @@ NB_MODULE(_ext, m) { //创建python模块
 
      m.def(
         "quantized_matmul",
-        &tiny_llm_ext::quantized_matmul,    // A  B. = output.  output.shape=[768,768].  qwen3 0.6B  4bit  flaot16 bf16
+        &tiny_llm_ext::quantized_matmul,
         "scales"_a,
         "biases"_a,
         "group_size"_a,
@@ -54,19 +60,4 @@ NB_MODULE(_ext, m) { //创建python模块
         nb::kw_only(),
         "use_simd"_a = true
 );
-
-    m.def(
-    "flash_attention",
-    &tiny_llm_ext::flash_attention,
-    "query"_a,
-    "key"_a,
-    "value"_a,
-    "mask"_a,
-    "scale"_a = 1.0,
-    "is_causal"_a = false,
-    "num_kv_heads"_a,
-    "num_heads"_a,
-    "stream"_a = nb::none()
-);
-
 }

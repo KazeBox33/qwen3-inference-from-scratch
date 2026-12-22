@@ -1,211 +1,326 @@
-from types import SimpleNamespace
+"""Week 3 Day 2 chunked-prefill tests."""
+
+from pathlib import Path
 
 import mlx.core as mx
+import numpy as np
+import pytest
 
-from .tiny_llm_base import (
-    BatchingKvCache,
-    Qwen3ModelWeek2,
-    Qwen3ModelWeek3,
-    TinyKvPagedCache,
-    TinyKvPagedPool,
-    flash_attention,
-    paged_attention,
-    scaled_dot_product_attention_grouped,
+if Path(__file__).parent.name == "tests_refsol":
+    import tiny_llm_ref.batch as batch_runtime
+    from tiny_llm_ref.attention import causal_mask
+else:
+    import tiny_llm.batch as batch_runtime
+    from tiny_llm.attention import causal_mask
+
+
+class FakeDetokenizer:
+    def __init__(self, _):
+        self.text = ""
+
+    def add_token(self, token):
+        self.text += str(token)
+
+
+class FakeTokenizer:
+    eos_token_id = 99
+    _tokenizer = object()
+    detokenizer = FakeDetokenizer(_tokenizer)
+
+    def encode(self, prompt, add_special_tokens=False):
+        assert not add_special_tokens
+        named_prompts = {
+            "active": [10],
+            "long": [20, 21, 22, 23, 24],
+            "eos": [40],
+            "at-limit": [50, 51],
+            "over-limit": [60, 61, 62],
+        }
+        return named_prompts.get(prompt, list(range(1, len(prompt) + 1)))
+
+
+class CacheReleaseProbe:
+    def __init__(self):
+        self.live_count = 0
+
+    def assert_all_released(self):
+        assert self.live_count == 0
+
+
+class DenseCacheDouble:
+    """Storage-neutral public cache lifecycle double."""
+
+    def __init__(self, release_probe=None, fail_materialize=False):
+        self.key_values = None
+        self.offset = 0
+        self.materialized = True
+        self.released = False
+        self.release_probe = release_probe
+        self.fail_materialize = fail_materialize
+        if self.release_probe is not None:
+            self.release_probe.live_count += 1
+
+    def update_and_fetch(self, key, value, mask_length=None, mask=None):
+        assert not self.released
+        assert key.shape == value.shape
+        if self.key_values is None:
+            keys, values = key, value
+        else:
+            keys = mx.concat([self.key_values[0], key], axis=2)
+            values = mx.concat([self.key_values[1], value], axis=2)
+        self.key_values = (keys, values)
+        self.offset = keys.shape[2]
+        self.materialized = False
+        return keys, values, self.offset, mask
+
+    def materialize(self):
+        self.materialized = True
+        if self.fail_materialize:
+            raise RuntimeError("injected materialization failure")
+
+    def release(self):
+        if self.released:
+            return
+        self.released = True
+        if self.release_probe is not None:
+            self.release_probe.live_count -= 1
+
+
+class ChunkBoundaryModel:
+    num_hidden_layers = 2
+
+    def create_kv_cache(self):
+        return [DenseCacheDouble() for _ in range(self.num_hidden_layers)]
+
+    def __call__(self, inputs, offsets, cache, logits_to_keep=1):
+        assert logits_to_keep == 1
+        offset = offsets[0] if isinstance(offsets, list) else int(offsets)
+        assert all(layer.offset == offset for layer in cache)
+        assert all(layer.materialized for layer in cache)
+
+        values = inputs.astype(mx.float32).reshape(1, 1, inputs.shape[1], 1)
+        accumulated_tokens = None
+        for layer in cache:
+            keys, _, _, _ = layer.update_and_fetch(values, values)
+            if accumulated_tokens is None:
+                accumulated_tokens = keys[0, 0, :, 0]
+
+        positions = mx.arange(1, accumulated_tokens.shape[0] + 1, dtype=mx.float32)
+        next_token = int(mx.sum(accumulated_tokens * positions).item()) % 128
+        logits = mx.zeros((1, 1, 128), dtype=mx.float32)
+        return logits.at[..., next_token].add(1)
+
+
+@pytest.mark.parametrize(
+    ("prompt_length", "expected_offsets"),
+    [(2, [2]), (3, [3]), (4, [3, 4])],
+    ids=["short", "exact", "step-plus-one"],
 )
-from .utils import assert_allclose
-
-
-def _random_chunk(
-    length: int, num_heads: int = 2, head_dim: int = 4
-) -> tuple[mx.array, mx.array]:
-    key = mx.random.normal(shape=(1, num_heads, length, head_dim)).astype(mx.float32)
-    value = mx.random.normal(shape=(1, num_heads, length, head_dim)).astype(mx.float32)
-    return key, value
-
-
-def _quantized_layer(
-    out_dim: int, in_dim: int, group_size: int = 128
-) -> SimpleNamespace:
-    weight = mx.random.normal(shape=(out_dim, in_dim), dtype=mx.bfloat16)
-    quantized_weight, scales, biases = mx.quantize(
-        weight, group_size=group_size, bits=4
+def test_chunk_boundaries_match_full_prompt_and_materialize_every_layer(
+    prompt_length, expected_offsets
+):
+    request = batch_runtime.Request(
+        ChunkBoundaryModel(),
+        FakeTokenizer(),
+        "x" * prompt_length,
+        prefill_max_step=3,
     )
-    return SimpleNamespace(
-        weight=quantized_weight,
-        scales=scales,
-        biases=biases,
-        group_size=group_size,
-        bits=4,
+    one_shot_request = batch_runtime.Request(
+        ChunkBoundaryModel(),
+        FakeTokenizer(),
+        "x" * prompt_length,
+        prefill_max_step=prompt_length,
     )
 
+    for expected_offset in expected_offsets:
+        request.try_prefill()
+        assert request.offset == expected_offset
+        assert all(layer.materialized for layer in request.kv_cache)
 
-def _fake_qwen3_mlx_model() -> SimpleNamespace:
-    mx.random.seed(0)
-    args = SimpleNamespace(
-        num_hidden_layers=2,
-        hidden_size=128,
-        vocab_size=128,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        head_dim=32,
-        intermediate_size=256,
-        rms_norm_eps=1e-5,
-        max_position_embeddings=128,
-        rope_theta=10000,
-        tie_word_embeddings=True,
+    assert request.is_prefill_done
+    one_shot_request.try_prefill()
+    expected_next_token = sum(
+        position * token
+        for position, token in enumerate(range(1, prompt_length + 1), start=1)
     )
-    embed_tokens = _quantized_layer(args.vocab_size, args.hidden_size)
-    kv_hidden_size = args.num_key_value_heads * args.head_dim
-    attn_hidden_size = args.num_attention_heads * args.head_dim
-    layers = []
-    for _ in range(args.num_hidden_layers):
-        layers.append(
-            SimpleNamespace(
-                self_attn=SimpleNamespace(
-                    q_proj=_quantized_layer(attn_hidden_size, args.hidden_size),
-                    k_proj=_quantized_layer(kv_hidden_size, args.hidden_size),
-                    v_proj=_quantized_layer(kv_hidden_size, args.hidden_size),
-                    o_proj=_quantized_layer(args.hidden_size, attn_hidden_size),
-                    q_norm=SimpleNamespace(
-                        weight=mx.ones((args.head_dim,), dtype=mx.bfloat16)
-                    ),
-                    k_norm=SimpleNamespace(
-                        weight=mx.ones((args.head_dim,), dtype=mx.bfloat16)
-                    ),
-                ),
-                mlp=SimpleNamespace(
-                    gate_proj=_quantized_layer(
-                        args.intermediate_size, args.hidden_size
-                    ),
-                    up_proj=_quantized_layer(args.intermediate_size, args.hidden_size),
-                    down_proj=_quantized_layer(
-                        args.hidden_size, args.intermediate_size
-                    ),
-                ),
-                input_layernorm=SimpleNamespace(
-                    weight=mx.ones((args.hidden_size,), dtype=mx.bfloat16)
-                ),
-                post_attention_layernorm=SimpleNamespace(
-                    weight=mx.ones((args.hidden_size,), dtype=mx.bfloat16)
-                ),
+    assert request.next_token == one_shot_request.next_token == expected_next_token
+    with pytest.raises(ValueError):
+        request.try_prefill()
+
+
+def test_nonzero_prefix_rectangular_mask_matches_one_shot_attention():
+    values = mx.array([2.0, 4.0, 6.0, 8.0, 10.0], dtype=mx.float32)
+    mask = causal_mask(L=2, S=5, dtype=mx.float32)
+    visible = mx.exp(mask)
+    chunked = mx.matmul(visible, values[:, None])[:, 0] / mx.sum(visible, axis=-1)
+    one_shot_final = mx.mean(values)
+
+    expected_mask = mx.array(
+        [
+            [0.0, 0.0, 0.0, 0.0, -mx.inf],
+            [0.0, 0.0, 0.0, 0.0, 0.0],
+        ],
+        dtype=mx.float32,
+    )
+    np.testing.assert_allclose(np.array(mask), np.array(expected_mask))
+    np.testing.assert_allclose(np.array(chunked), np.array([5.0, 6.0]))
+    np.testing.assert_allclose(np.array(chunked[-1]), np.array(one_shot_final))
+
+
+class SchedulerModel:
+    num_hidden_layers = 2
+
+    def __init__(self, release_probe=None, fail_at=None):
+        self.fail_at = fail_at
+        self.release_probe = release_probe
+        self.decode_advances = 0
+
+    def create_kv_cache(self):
+        group = [
+            DenseCacheDouble(
+                release_probe=self.release_probe,
+                fail_materialize=self.fail_at == "materialize" and layer == 0,
             )
+            for layer in range(self.num_hidden_layers)
+        ]
+        return group
+
+    def __call__(self, inputs, offsets, cache, logits_to_keep=1):
+        assert logits_to_keep == 1
+        # Request prefill is a one-row call. This fake uses a two-slot batch so
+        # decode is distinguishable without depending on a concrete cache type.
+        is_decode = inputs.shape[0] == 2
+        if self.fail_at == "prefill" and not is_decode:
+            raise RuntimeError("injected prefill failure")
+        if self.fail_at == "decode" and is_decode:
+            raise RuntimeError("injected decode failure")
+
+        sequence_length = 1 if is_decode else inputs.shape[1]
+        values = inputs.astype(mx.float32).reshape(
+            inputs.shape[0], 1, sequence_length, 1
         )
-    return SimpleNamespace(
-        args=args,
-        model=SimpleNamespace(
-            embed_tokens=embed_tokens,
-            layers=layers,
-            norm=SimpleNamespace(
-                weight=mx.ones((args.hidden_size,), dtype=mx.bfloat16)
-            ),
-        ),
+        for layer in cache:
+            layer.update_and_fetch(values, values, mask_length=sequence_length)
+
+        input_tokens = inputs[:, -1].tolist()
+        if is_decode:
+            self.decode_advances += sum(token != 0 for token in input_tokens)
+
+        next_by_token = {
+            0: 99,
+            1: 2,
+            2: 3,
+            3: 4,
+            4: 99,
+            5: 99,
+            10: 1,
+            20: 1,
+            21: 1,
+            22: 1,
+            23: 1,
+            40: 99,
+            51: 7,
+        }
+        logits = mx.zeros((inputs.shape[0], 1, 100), dtype=mx.float32)
+        for row, token in enumerate(input_tokens):
+            if token == 24:
+                next_token = 99 if self.decode_advances >= 3 else 88
+            else:
+                next_token = next_by_token.get(token, 99)
+            logits[row, 0, next_token] = 1
+        return logits
+
+
+def test_active_decode_advances_between_long_prompt_chunks_and_results_are_ordered(
+    capsys,
+):
+    release_probe = CacheReleaseProbe()
+    model = SchedulerModel(release_probe=release_probe)
+
+    result = batch_runtime.batch_generate(
+        model,
+        FakeTokenizer(),
+        ["active", "long"],
+        max_seq_len=8,
+        batch_size=2,
+        prefill_step=2,
     )
 
+    assert result == [(1, ""), (0, "1234")]
+    release_probe.assert_all_released()
+    capsys.readouterr()
 
-def test_task_1_paged_attention_matches_dense_flash_attention():
-    page_size = 4
-    pool = TinyKvPagedPool(page_size=page_size)
-    cache = TinyKvPagedCache(pool=pool)
-    first_key, first_value = _random_chunk(3)
-    second_key, second_value = _random_chunk(3)
 
-    cache.update_and_fetch(first_key, first_value)
-    metadata = cache.update_and_fetch_paged(second_key, second_value, mask="causal")
+@pytest.mark.parametrize(
+    ("prompt", "max_seq_len"),
+    [("eos", 4), ("at-limit", 2)],
+    ids=["immediate-eos", "exact-max-length"],
+)
+def test_normal_completion_releases_every_request_cache(capsys, prompt, max_seq_len):
+    release_probe = CacheReleaseProbe()
+    model = SchedulerModel(release_probe=release_probe)
 
-    query = mx.random.normal(shape=(1, 4, second_key.shape[2], 4)).astype(mx.float32)
-    dense_key, dense_value = cache.gather_dense()
-    dense_output = flash_attention(
-        query,
-        dense_key,
-        dense_value,
-        mask="causal",
-    )
-    paged_output = paged_attention(
-        query,
-        metadata.key_pages,
-        metadata.value_pages,
-        metadata.block_table,
-        metadata.context_lens,
-        metadata.page_size,
-        mask=metadata.mask,
+    result = batch_runtime.batch_generate(
+        model,
+        FakeTokenizer(),
+        [prompt],
+        max_seq_len=max_seq_len,
+        batch_size=2,
+        prefill_step=2,
     )
 
-    assert metadata.block_table.tolist() == [[0, 1]]
-    assert metadata.context_lens.tolist() == [6]
-    assert metadata.key_pages.shape == (2, 2, page_size, 4)
-    assert metadata.value_pages.shape == (2, 2, page_size, 4)
-    assert_allclose(paged_output, dense_output, precision=mx.float32)
+    assert result == [(0, "")]
+    release_probe.assert_all_released()
+    capsys.readouterr()
 
 
-def test_task_2_batched_paged_attention_matches_dense_attention():
-    page_size = 4
-    pool = TinyKvPagedPool(page_size=page_size)
-    first = TinyKvPagedCache(pool=pool)
-    second = TinyKvPagedCache(pool=pool)
-    first.update_and_fetch(*_random_chunk(3))
-    second.update_and_fetch(*_random_chunk(6))
+def test_oversized_prompt_leaves_no_owned_cache_live(capsys):
+    release_probe = CacheReleaseProbe()
+    model = SchedulerModel(release_probe=release_probe)
 
-    batch = BatchingKvCache(max_active_requests=3, max_seq_len=16)
-    batch.add_request(first, 0)
-    batch.add_request(second, 2)
-
-    keys = mx.zeros((3, 2, 1, 4), dtype=mx.float32)
-    values = mx.zeros((3, 2, 1, 4), dtype=mx.float32)
-    keys[0:1], values[0:1] = _random_chunk(1)
-    keys[2:3], values[2:3] = _random_chunk(1)
-
-    metadata = batch.update_and_fetch_paged(
-        keys,
-        values,
-        mask_length=1,
-        mask="causal",
-    )
-    query = mx.random.normal(shape=(3, 4, 1, 4)).astype(mx.float32)
-    paged_output = paged_attention(
-        query,
-        metadata.key_pages,
-        metadata.value_pages,
-        metadata.block_table,
-        metadata.context_lens,
-        metadata.page_size,
-        mask=metadata.mask,
-    )
-
-    first_key, first_value = first.gather_dense()
-    first_output = scaled_dot_product_attention_grouped(
-        query[0:1], first_key, first_value, mask="causal"
-    )
-    second_key, second_value = second.gather_dense()
-    second_output = scaled_dot_product_attention_grouped(
-        query[2:3], second_key, second_value, mask="causal"
-    )
-
-    assert metadata.context_lens.tolist() == [4, 0, 7]
-    assert metadata.block_table.shape == (3, 2)
-    assert metadata.block_table.tolist()[1] == [-1, -1]
-    assert metadata.key_pages.shape == (3, 2, page_size, 4)
-    assert_allclose(paged_output[0:1], first_output, precision=mx.float32)
-    assert_allclose(paged_output[2:3], second_output, precision=mx.float32)
-
-
-def test_task_3_incremental_decode_matches_week2_with_paged_attention():
-    mlx_model = _fake_qwen3_mlx_model()
-    week2_model = Qwen3ModelWeek2(mlx_model)
-    week3_model = Qwen3ModelWeek3(mlx_model, page_size=4)
-    inputs = mx.array([[1, 5, 7, 3, 9, 11]], dtype=mx.int32)
-    week2_cache = week2_model.create_kv_cache()
-    week3_cache = week3_model.create_kv_cache()
-
-    for offset in range(inputs.shape[1]):
-        token = inputs[:, offset : offset + 1]
-        week2_out = week2_model(token, offset, week2_cache)
-        week3_out = week3_model(token, offset, week3_cache)
-        week2_out = week2_out - mx.logsumexp(week2_out, keepdims=True)
-        week3_out = week3_out - mx.logsumexp(week3_out, keepdims=True)
-        assert_allclose(
-            week3_out,
-            week2_out,
-            precision=mx.bfloat16,
-            rtol=1e-3,
-            atol=1e-3,
+    with pytest.raises(ValueError):
+        batch_runtime.batch_generate(
+            model,
+            FakeTokenizer(),
+            ["over-limit"],
+            max_seq_len=2,
+            batch_size=1,
+            prefill_step=2,
         )
+
+    release_probe.assert_all_released()
+    capsys.readouterr()
+
+
+class FailingDetokenizer(FakeDetokenizer):
+    def add_token(self, token):
+        raise RuntimeError("injected detokenization failure")
+
+
+class FailingTokenizer(FakeTokenizer):
+    detokenizer = FailingDetokenizer(FakeTokenizer._tokenizer)
+
+
+@pytest.mark.parametrize(
+    "failure_point", ["prefill", "materialize", "decode", "detokenize"]
+)
+def test_failures_release_every_owned_request_cache(capsys, failure_point):
+    release_probe = CacheReleaseProbe()
+    model = SchedulerModel(
+        release_probe=release_probe,
+        fail_at=None if failure_point == "detokenize" else failure_point,
+    )
+    tokenizer = FailingTokenizer() if failure_point == "detokenize" else FakeTokenizer()
+
+    with pytest.raises(RuntimeError):
+        batch_runtime.batch_generate(
+            model,
+            tokenizer,
+            ["active"],
+            max_seq_len=8,
+            batch_size=2,
+            prefill_step=2,
+        )
+
+    release_probe.assert_all_released()
+    capsys.readouterr()

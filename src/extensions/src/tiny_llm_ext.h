@@ -10,7 +10,7 @@ namespace mx = mlx::core;
 
 namespace tiny_llm_ext {
 
-void load_library(mx::Device d, const char *path);
+void load_library(const char *path);
 
 mx::array rms_norm(const mx::array& x, const mx::array& weight, float eps, mx::StreamOrDevice s = {});
 
@@ -98,6 +98,31 @@ private:
     int start_;
 };
 
+mx::array paged_attention(const mx::array& q, const mx::array& key_pages,
+                          const mx::array& value_pages, const mx::array& block_table,
+                          const mx::array& context_lens, float scale, bool is_causal,
+                          int num_kv_heads, int num_heads, mx::StreamOrDevice s = {});
+
+class PagedAttention : public mx::Primitive {
+public:
+    PagedAttention(mx::Stream stream, float scale, bool is_causal, int num_kv_heads, int num_heads)
+        : mx::Primitive(stream), scale_(scale), is_causal_(is_causal),
+          num_kv_heads_(num_kv_heads), num_heads_(num_heads) {}
+    void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override;
+    void eval_gpu(const std::vector<mx::array>&, std::vector<mx::array>&) override;
+    std::pair<std::vector<mx::array>, std::vector<int>> vmap(
+        const std::vector<mx::array>&, const std::vector<int>&) override {
+        throw std::runtime_error("PagedAttention has no vmap implementation.");
+    }
+    const char* name() const override { return "PagedAttention"; }
+
+private:
+    float scale_;
+    bool is_causal_;
+    int num_kv_heads_;
+    int num_heads_;
+};
+
 mx::array quantized_matmul(
     const mx::array &scales,
     const mx::array &biases,
@@ -131,51 +156,20 @@ private:
     bool use_simd_;
 };
 
-mx::array flash_attention(
-    const mx::array& q,
-    const mx::array& k,
-    const mx::array& v,
-    const mx::array& mask,
-    float scale,
-    bool is_causal,
-    int num_kv_heads,
-    int num_heads,
-    mx::StreamOrDevice s={}
-);
+mx::array quantized_embedding(const mx::array& indices, const mx::array& scales,
+                              const mx::array& biases, const mx::array& weight,
+                              int group_size, int bits, mx::StreamOrDevice s = {});
 
-class FlashAttention:public mx::Primitive{
+class QuantizedEmbedding : public mx::Primitive {
 public:
-    explicit FlashAttention(
-        mx::Stream stream,
-        float scale,
-        bool is_causal,
-        int num_kv_heads,
-        int num_heads
-    ):mx::Primitive(stream),
-          scale_(scale),
-          is_causal_(is_causal),
-          num_kv_heads_(num_kv_heads),
-          num_heads_(num_heads) {}
-
-    void eval_cpu(
-        const std::vector<mx::array> &inputs,
-        std::vector<mx::array> &outputs
-    ) override;
-
-    void eval_gpu(
-        const std::vector<mx::array> &inputs,
-        std::vector<mx::array> &outputs
-    ) override;
-
-    const char* name() const override { return "FlashAttention"; }
-
-    bool is_equivalent(const mx::Primitive &other) const override;
-          
-private:
-    float scale_;
-    bool is_causal_;
-    int num_kv_heads_;
-    int num_heads_;
+    explicit QuantizedEmbedding(mx::Stream stream) : mx::Primitive(stream) {}
+    void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override;
+    void eval_gpu(const std::vector<mx::array>&, std::vector<mx::array>&) override;
+    std::pair<std::vector<mx::array>, std::vector<int>> vmap(
+        const std::vector<mx::array>&, const std::vector<int>&) override {
+        throw std::runtime_error("QuantizedEmbedding has no vmap implementation.");
+    }
+    const char* name() const override { return "QuantizedEmbedding"; }
 };
 
 }  // namespace tiny_llm_ext

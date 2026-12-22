@@ -86,8 +86,7 @@ class Qwen3MultiHeadAttention:
         self.num_heads=num_heads
         self.num_kv_heads=num_kv_heads
         self.head_dim=head_dim
-        self.scale = head_dim**-0.5
-# 768 -> vocab_size
+        self.scale=mx.rsqrt(head_dim)
         self.wq=wq
         self.wk=wk
         self.wv=wv
@@ -290,7 +289,7 @@ class Qwen3ModelWeek2:
     ):
         if checkpoint is None:
             # The batch model needs the finished Week 2 path with per-request RoPE.
-            checkpoint = "tiled-prefill" if use_mlx_quantized_linear else "quantized-matvec"
+            checkpoint = "tiled-prefill"
         if checkpoint not in WEEK2_CHECKPOINT_FEATURES:
             raise ValueError(f"unknown Week 2 checkpoint {checkpoint!r}")
         self.checkpoint = checkpoint
